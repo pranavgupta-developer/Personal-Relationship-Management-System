@@ -39,11 +39,20 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, expected)
 
 
-def create_access_token(user_id: str, expires_delta: timedelta | None = None) -> str:
-    """Create a signed JWT access token."""
+def hash_opaque_token(raw_token: str) -> str:
+    """Hash an opaque verification/reset token with SHA-256 before DB storage."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_access_token(
+    user_id: str,
+    token_version: int = 1,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """Create a signed JWT access token bound to the user's token_version."""
     now = datetime.now(timezone.utc)
     expire = now + (expires_delta or timedelta(minutes=settings.access_token_expire_minutes))
-    payload = {"sub": user_id, "iat": now, "exp": expire}
+    payload = {"sub": user_id, "tv": token_version, "iat": now, "exp": expire}
     return jwt.encode(payload, settings.secret_key, algorithm="HS256")
 
 
@@ -99,3 +108,11 @@ def decrypt_json(ciphertext: str | None) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         return {}
+
+
+def sanitize_csv_cell(value: object) -> str:
+    """Neutralize CSV formula injection (=, +, -, @, tab, CR) on spreadsheet export."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text

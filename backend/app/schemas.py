@@ -14,6 +14,8 @@ class UserRegister(BaseModel):
     full_name: str = Field(min_length=1, max_length=200)
     password: str = Field(min_length=8, max_length=128)
     timezone: str = Field(default="Asia/Kolkata", max_length=100)
+    preferred_language: str = Field(default="en", max_length=20)
+    privacy_consent: bool = True
     seed_sample_data: bool = False
 
 
@@ -22,10 +24,31 @@ class UserLogin(BaseModel):
     password: str
 
 
+class GoogleAuthRequest(BaseModel):
+    id_token: str = Field(min_length=10)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=10)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=10)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class UserUpdate(BaseModel):
     full_name: str | None = Field(default=None, min_length=1, max_length=200)
     timezone: str | None = Field(default=None, max_length=100)
     default_reminder_hour: int | None = Field(default=None, ge=0, le=23)
+    preferred_language: str | None = Field(default=None, max_length=20)
+    default_tone: str | None = Field(default=None, max_length=40)
+    notification_preferences: dict[str, Any] | None = None
+    ai_preferences: dict[str, Any] | None = None
 
 
 class UserOut(BaseModel):
@@ -34,8 +57,14 @@ class UserOut(BaseModel):
     id: uuid.UUID
     email: EmailStr
     full_name: str
+    role: str
+    email_verified: bool
     timezone: str
     default_reminder_hour: int
+    preferred_language: str
+    default_tone: str
+    notification_preferences: dict[str, Any]
+    ai_preferences: dict[str, Any]
     created_at: datetime
 
 
@@ -43,6 +72,7 @@ class AuthTokenOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserOut
+    verification_token_preview: str | None = None
 
 
 # --- Categories ---
@@ -175,6 +205,12 @@ class ContactOut(BaseModel):
     is_archived: bool
     created_at: datetime
     updated_at: datetime
+
+
+class ContactImportResult(BaseModel):
+    imported_count: int
+    skipped_count: int
+    errors: list[str] = Field(default_factory=list)
 
 
 # --- Interactions ---
@@ -373,6 +409,7 @@ class ContactInsightsOut(BaseModel):
     missing_fields: list[str]
     context_used: list[str]
     generation_mode: str
+    cached: bool = False
 
 
 class InsightsOverviewOut(BaseModel):
@@ -387,7 +424,14 @@ class InsightsOverviewOut(BaseModel):
     contacts_missing_info: list[dict[str, Any]]
 
 
-# --- Dashboard ---
+class AIUsageSummaryOut(BaseModel):
+    monthly_used: int
+    monthly_limit: int
+    total_tokens_30d: int
+    estimated_cost_usd_30d: float
+
+
+# --- Dashboard & Daily Briefing ---
 
 class DashboardOut(BaseModel):
     total_contacts: int
@@ -406,7 +450,82 @@ class DashboardOut(BaseModel):
     engagement_trends: list[dict[str, Any]]
 
 
-# --- Integrations & Privacy ---
+class DailyBriefingOut(BaseModel):
+    date: str
+    timezone: str
+    summary_text: str
+    people_to_contact: list[FollowUpOut]
+    upcoming_birthdays: list[EventOut]
+    upcoming_anniversaries: list[EventOut]
+    overdue_follow_ups_count: int
+    important_connections: list[ContactOut]
+    suggested_activities: list[str]
+
+
+# --- Billing & Subscriptions ---
+
+class SubscriptionPlanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    code: str
+    name: str
+    description: str
+    price_usd_cents: int
+    price_inr_paise: int
+    billing_interval: str
+    max_contacts: int
+    max_ai_drafts_per_month: int
+    allow_advanced_insights: bool
+    allow_integrations: bool
+    allow_email_briefings: bool
+    allow_csv_import: bool
+    features_json: list[str]
+
+
+class UserSubscriptionOut(BaseModel):
+    id: uuid.UUID
+    plan: SubscriptionPlanOut
+    provider: str
+    status: str
+    current_period_start: datetime
+    current_period_end: datetime | None
+    cancel_at_period_end: bool
+    contacts_used: int
+    ai_drafts_used_this_month: int
+
+
+class CheckoutRequest(BaseModel):
+    plan_code: Literal["free", "pro", "premium"]
+    provider: Literal["stripe", "razorpay", "sandbox"] = "stripe"
+    currency: Literal["USD", "INR"] = "USD"
+
+
+class CheckoutResponse(BaseModel):
+    mode: str  # stripe_checkout | razorpay_order | sandbox_pending | downgraded | configuration_required
+    checkout_url: str | None = None
+    session_id: str | None = None
+    razorpay_order_id: str | None = None
+    razorpay_key_id: str | None = None
+    amount_cents: int = 0
+    currency: str = "USD"
+    message: str
+
+
+class BillingInvoiceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    invoice_number: str
+    provider: str
+    amount_cents: int
+    currency: str
+    status: str
+    description: str
+    issued_at: datetime
+
+
+# --- Integrations, Email Logs & Admin Analytics ---
 
 ProviderType = Literal["google_calendar", "gmail", "google_contacts", "outlook", "whatsapp", "linkedin"]
 
@@ -429,3 +548,32 @@ class IntegrationOut(BaseModel):
     last_synced_at: datetime | None
     required_fields: list[str]
     configured_keys: list[str]
+
+
+class EmailDeliveryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    recipient_email: str
+    category: str
+    subject: str
+    provider: str
+    status: str
+    error_message: str | None
+    attempts: int
+    created_at: datetime
+
+
+class AdminAnalyticsOut(BaseModel):
+    total_users: int
+    verified_users: int
+    active_users_30d: int
+    new_registrations_30d: int
+    total_contacts: int
+    total_interactions: int
+    follow_ups_completed: int
+    ai_requests_30d: int
+    estimated_ai_cost_usd_30d: float
+    mrr_usd_cents: int
+    subscriptions_by_plan: dict[str, int]
+    recent_events: list[dict[str, Any]]

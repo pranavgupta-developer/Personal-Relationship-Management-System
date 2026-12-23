@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.models import (
+    AIUsageLog,
     Contact,
     ImportantEvent,
     Interaction,
@@ -19,6 +21,7 @@ from app.models import (
 )
 from app.routers.contacts import serialize_contact
 from app.schemas import (
+    AIUsageSummaryOut,
     ContactInsightsOut,
     DraftGenerateRequest,
     DraftOut,
@@ -27,12 +30,15 @@ from app.schemas import (
 )
 from app.security import encrypt_text
 from app.services.ai_assistant import generate_contact_insights, generate_personalized_draft
+from app.services.audit import track_analytics_event
+from app.services.billing import check_ai_quota, get_active_plan, get_monthly_ai_usage_count
 from app.services.intelligence import (
     detect_missing_fields,
     get_effective_interval_days,
     recalculate_contact_metrics,
     recommend_reconnection_interval,
 )
+from app.services.rate_limit import rate_limiter
 
 router = APIRouter(tags=["ai-and-insights"])
 
@@ -53,6 +59,28 @@ def _serialize_draft(draft: MessageDraft) -> DraftOut:
         approved_at=draft.approved_at,
         sent_at=draft.sent_at,
         created_at=draft.created_at,
+    )
+
+
+@router.get("/ai/usage", response_model=AIUsageSummaryOut)
+def get_ai_usage_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AIUsageSummaryOut:
+    plan = get_active_plan(db, current_user)
+    used = get_monthly_ai_usage_count(db, current_user)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    row = db.execute(
+        select(
+            func.coalesce(func.sum(AIUsageLog.prompt_tokens + AIUsageLog.completion_tokens), 0),
+            func.coalesce(func.sum(AIUsageLog.estimated_cost_usd), 0.0),
+        ).where(AIUsageLog.user_id == current_user.id, AIUsageLog.created_at >= cutoff)
+    ).one()
+    return AIUsageSummaryOut(
+        monthly_used=used,
+        monthly_limit=plan.max_ai_drafts_per_month,
+        total_tokens_30d=int(row[0] or 0),
+        estimated_cost_usd_30d=round(float(row[1] or 0.0), 6),
     )
 
 
@@ -82,6 +110,15 @@ def generate_draft(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DraftOut:
+    if not (current_user.ai_preferences or {}).get("ai_enabled", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="AI assistant is disabled in your privacy settings.",
+        )
+
+    rate_limiter.check("ai", str(current_user.id), settings.rate_limit_ai_per_min)
+    check_ai_quota(db, current_user)
+
     contact = db.scalar(
         select(Contact)
         .options(joinedload(Contact.category))
@@ -101,6 +138,7 @@ def generate_draft(
 
     result = generate_personalized_draft(
         db=db,
+        user=current_user,
         contact=contact,
         occasion=payload.occasion,
         tone=payload.tone,
@@ -121,6 +159,12 @@ def generate_draft(
         status="draft",
     )
     db.add(draft)
+    track_analytics_event(
+        db,
+        "ai_draft_generated",
+        user_id=current_user.id,
+        properties={"tone": payload.tone, "mode": result["generation_mode"]},
+    )
     db.commit()
     loaded = db.scalar(
         select(MessageDraft).options(joinedload(MessageDraft.contact)).where(MessageDraft.id == draft.id)
@@ -236,7 +280,7 @@ def get_contact_insights(
             .order_by(Interaction.occurred_at.desc())
         )
     )
-    ai_data = generate_contact_insights(db, contact)
+    ai_data = generate_contact_insights(db, current_user, contact)
     return ContactInsightsOut(
         contact_id=contact.id,
         contact_name=contact.full_name,
@@ -250,6 +294,7 @@ def get_contact_insights(
         missing_fields=detect_missing_fields(contact),
         context_used=ai_data["context_used"],
         generation_mode=ai_data["generation_mode"],
+        cached=bool(ai_data.get("cached", False)),
     )
 
 

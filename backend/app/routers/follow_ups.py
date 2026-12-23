@@ -12,6 +12,7 @@ from app.dependencies import get_current_user
 from app.models import Contact, FollowUpRecommendation, Interaction, User
 from app.schemas import FollowUpAction, FollowUpOut
 from app.security import encrypt_text
+from app.services.audit import track_analytics_event
 from app.services.intelligence import recalculate_contact_metrics, refresh_follow_ups_for_user
 
 router = APIRouter(prefix="/follow-ups", tags=["follow-ups"])
@@ -93,6 +94,7 @@ def act_on_follow_up(
     if payload.action == "complete":
         rec.status = "completed"
         rec.resolved_at = now
+        track_analytics_event(db, "follow_up_completed", user_id=current_user.id)
         if payload.log_interaction and rec.contact:
             db.add(
                 Interaction(

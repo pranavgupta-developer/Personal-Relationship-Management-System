@@ -248,6 +248,13 @@ def test_ai_draft_approval_and_no_fabrication_context(client):
 def test_integrations_and_privacy_export(client):
     headers = _register_and_auth(client, "privacy@prmtest.example.com", seed_sample=True)
 
+    # Upgrade to Pro via sandbox webhook before configuring external integrations
+    up = client.post(
+        "/api/v1/billing/sandbox/complete?plan_code=pro&provider=stripe",
+        headers=headers,
+    )
+    assert up.status_code == 200
+
     # Modular integration configuration
     upd = client.put(
         "/api/v1/integrations/google_calendar",

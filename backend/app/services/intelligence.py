@@ -14,6 +14,7 @@ from app.models import (
     Interaction,
     User,
 )
+from app.services.events import safe_zoneinfo
 
 RICH_CHANNELS = {"call", "meeting", "video_conference", "video", "in_person"}
 
@@ -205,8 +206,8 @@ def refresh_follow_ups_for_user(db: Session, user: User, today: date | None = No
     Deterministically evaluate contacts, interactions, and upcoming events to generate
     reasoned follow-up recommendations without creating duplicate pending items.
     """
-    ref_today = today or date.today()
     now_utc = datetime.now(timezone.utc)
+    ref_today = today or now_utc.astimezone(safe_zoneinfo(user.timezone)).date()
 
     contacts = list(
         db.scalars(

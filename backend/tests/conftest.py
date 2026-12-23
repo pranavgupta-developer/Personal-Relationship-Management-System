@@ -14,13 +14,16 @@ from sqlalchemy import text
 
 from app.database import SessionLocal, engine
 from app.main import app
+from app.services.rate_limit import rate_limiter
 
 
 @pytest.fixture(autouse=True)
 def clean_test_users():
+    rate_limiter.reset()
     yield
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM users WHERE email LIKE '%@prmtest.example.com'"))
+        conn.execute(text("DELETE FROM payment_webhook_events WHERE external_event_id LIKE 'evt_%' OR external_event_id LIKE 'acc_%'"))
 
 
 @pytest.fixture()

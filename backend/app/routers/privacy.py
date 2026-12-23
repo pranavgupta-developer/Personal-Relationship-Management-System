@@ -7,14 +7,14 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_admin, get_current_user
 from app.models import (
     Contact,
     ImportantEvent,
@@ -24,18 +24,22 @@ from app.models import (
     User,
 )
 from app.routers.contacts import serialize_contact
-from app.security import decrypt_text
+from app.security import decrypt_text, sanitize_csv_cell
 from app.seed import seed_demo_network
+from app.services.audit import log_audit_event
 
 router = APIRouter(prefix="/privacy", tags=["privacy-and-backup"])
 
 
 @router.get("/export")
 def export_user_data(
+    request: Request,
     fmt: str = Query(default="json", pattern="^(json|csv)$"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    log_audit_event(db, "privacy.export", user_id=current_user.id, request=request, metadata={"format": fmt})
+    db.commit()
     contacts = list(
         db.scalars(
             select(Contact)
@@ -65,18 +69,18 @@ def export_user_data(
         for c in contacts:
             writer.writerow(
                 [
-                    c.full_name,
-                    c.category.name if c.category else "",
-                    c.email or "",
-                    c.phone or "",
-                    c.company or "",
-                    c.designation or "",
-                    c.location or "",
-                    c.birthday.isoformat() if c.birthday else "",
-                    c.preferred_channel,
+                    sanitize_csv_cell(c.full_name),
+                    sanitize_csv_cell(c.category.name if c.category else ""),
+                    sanitize_csv_cell(c.email or ""),
+                    sanitize_csv_cell(c.phone or ""),
+                    sanitize_csv_cell(c.company or ""),
+                    sanitize_csv_cell(c.designation or ""),
+                    sanitize_csv_cell(c.location or ""),
+                    sanitize_csv_cell(c.birthday.isoformat() if c.birthday else ""),
+                    sanitize_csv_cell(c.preferred_channel),
                     c.engagement_score,
-                    c.relationship_status,
-                    c.how_we_met or "",
+                    sanitize_csv_cell(c.relationship_status),
+                    sanitize_csv_cell(c.how_we_met or ""),
                 ]
             )
         buf.seek(0)
@@ -163,9 +167,13 @@ def seed_sample_for_current_user(
 
 @router.post("/backup")
 def create_local_backup(
-    current_user: User = Depends(get_current_user),
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin),
 ) -> dict[str, str]:
-    """Trigger a local PostgreSQL pg_dump snapshot into backend/backups/."""
+    """Admin-only: trigger a local PostgreSQL pg_dump snapshot into backend/backups/."""
+    log_audit_event(db, "admin.backup", user_id=current_user.id, request=request)
+    db.commit()
     backup_dir = Path(__file__).resolve().parent.parent.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")

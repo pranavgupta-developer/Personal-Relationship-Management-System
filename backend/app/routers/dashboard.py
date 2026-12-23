@@ -21,7 +21,7 @@ from app.routers.contacts import serialize_contact
 from app.routers.events import serialize_event
 from app.routers.follow_ups import serialize_follow_up
 from app.schemas import DashboardOut
-from app.services.events import process_event_reminders
+from app.services.events import process_event_reminders, safe_zoneinfo
 from app.services.intelligence import refresh_follow_ups_for_user
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -36,8 +36,8 @@ def get_dashboard(
     process_event_reminders(db, current_user)
     refresh_follow_ups_for_user(db, current_user)
 
-    today = date.today()
     now = datetime.now(timezone.utc)
+    today = now.astimezone(safe_zoneinfo(current_user.timezone)).date()
 
     contacts = list(
         db.scalars(

@@ -1,16 +1,30 @@
 from __future__ import annotations
 
+import csv
+import io
 import uuid
+from datetime import date
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.models import Contact, Interaction, RelationshipCategory, User
-from app.schemas import ContactCreate, ContactOut, ContactUpdate, InteractionOut
+from app.schemas import (
+    ContactCreate,
+    ContactImportResult,
+    ContactOut,
+    ContactUpdate,
+    InteractionOut,
+)
 from app.security import decrypt_text, encrypt_text
+from app.services.audit import track_analytics_event
+from app.services.billing import check_contact_quota, require_plan_feature
 from app.services.events import process_event_reminders, sync_contact_date_events
 from app.services.intelligence import (
     detect_missing_fields,
@@ -21,6 +35,24 @@ from app.services.intelligence import (
 )
 
 router = APIRouter(prefix="/contacts", tags=["contacts"])
+
+MAX_AVATAR_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+def _avatar_dir() -> Path:
+    p = Path(__file__).resolve().parent.parent.parent / settings.upload_dir / "avatars"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _detect_image_extension(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 def serialize_contact(contact: Contact, interactions: list[Interaction] | None = None) -> ContactOut:
@@ -67,6 +99,16 @@ def serialize_contact(contact: Contact, interactions: list[Interaction] | None =
     )
 
 
+@router.get("/avatars/{filename}")
+def get_avatar(filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename.")
+    path = _avatar_dir() / filename
+    if not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar not found.")
+    return FileResponse(path)
+
+
 @router.get("", response_model=list[ContactOut])
 def list_contacts(
     search: str | None = Query(default=None),
@@ -110,6 +152,8 @@ def create_contact(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ContactOut:
+    check_contact_quota(db, current_user, additional=1)
+
     if payload.category_id:
         cat = db.scalar(
             select(RelationshipCategory).where(
@@ -153,6 +197,7 @@ def create_contact(
 
     sync_contact_date_events(db, current_user, contact)
     recalculate_contact_metrics(db, contact)
+    track_analytics_event(db, "contact_created", user_id=current_user.id)
     db.commit()
     db.refresh(contact)
     process_event_reminders(db, current_user)
@@ -162,6 +207,120 @@ def create_contact(
         select(Contact).options(joinedload(Contact.category)).where(Contact.id == contact.id)
     )
     return serialize_contact(loaded or contact)
+
+
+@router.post("/import", response_model=ContactImportResult)
+async def import_contacts_csv(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ContactImportResult:
+    require_plan_feature(db, current_user, "allow_csv_import", "CSV Contact Import")
+    raw = await file.read()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file must be 2 MB or smaller.")
+    try:
+        text_data = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV must be UTF-8 encoded.") from exc
+
+    reader = csv.DictReader(io.StringIO(text_data))
+    rows = list(reader)
+    if not rows:
+        return ContactImportResult(imported_count=0, skipped_count=0, errors=["CSV file is empty."])
+
+    categories = {
+        c.name.lower(): c.id
+        for c in db.scalars(
+            select(RelationshipCategory).where(RelationshipCategory.user_id == current_user.id)
+        )
+    }
+
+    imported = 0
+    skipped = 0
+    errors: list[str] = []
+    for idx, row in enumerate(rows, start=2):
+        name = (row.get("Full Name") or row.get("full_name") or row.get("name") or "").strip()
+        if not name:
+            skipped += 1
+            errors.append(f"Row {idx}: missing Full Name")
+            continue
+
+        try:
+            check_contact_quota(db, current_user, additional=1)
+        except HTTPException as exc:
+            skipped += len(rows) - (idx - 2)
+            errors.append(str(exc.detail))
+            break
+
+        bday_val: date | None = None
+        raw_bday = (row.get("Birthday") or row.get("birthday") or "").strip()
+        if raw_bday:
+            try:
+                bday_val = date.fromisoformat(raw_bday)
+            except ValueError:
+                pass
+
+        cat_name = (row.get("Category") or row.get("category") or "").strip().lower()
+        contact = Contact(
+            user_id=current_user.id,
+            category_id=categories.get(cat_name),
+            full_name=name[:200],
+            email=(row.get("Email") or row.get("email") or "").strip() or None,
+            phone=(row.get("Phone") or row.get("phone") or "").strip() or None,
+            company=(row.get("Company") or row.get("company") or "").strip() or None,
+            designation=(row.get("Designation") or row.get("designation") or "").strip() or None,
+            location=(row.get("Location") or row.get("location") or "").strip() or None,
+            birthday=bday_val,
+            how_we_met=(row.get("How We Met") or row.get("how_we_met") or "").strip() or None,
+            timezone=current_user.timezone,
+            preferred_channel=(row.get("Preferred Channel") or row.get("preferred_channel") or "email").strip() or "email",
+        )
+        db.add(contact)
+        db.flush()
+        sync_contact_date_events(db, current_user, contact)
+        recalculate_contact_metrics(db, contact)
+        imported += 1
+
+    if imported > 0:
+        track_analytics_event(db, "contacts_imported", user_id=current_user.id, properties={"count": imported})
+    db.commit()
+    return ContactImportResult(imported_count=imported, skipped_count=skipped, errors=errors[:10])
+
+
+@router.post("/{contact_id}/avatar", response_model=ContactOut)
+async def upload_contact_avatar(
+    contact_id: uuid.UUID,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ContactOut:
+    contact = db.scalar(
+        select(Contact)
+        .options(joinedload(Contact.category))
+        .where(Contact.id == contact_id, Contact.user_id == current_user.id)
+    )
+    if not contact:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found.")
+
+    data = await file.read()
+    if len(data) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Avatar image must be 2 MB or smaller.")
+    ext = _detect_image_extension(data)
+    if not ext:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported image format. Upload a PNG, JPEG, or WebP image.",
+        )
+
+    filename = f"{contact.id}_{uuid.uuid4().hex[:8]}.{ext}"
+    target = _avatar_dir() / filename
+    target.write_bytes(data)
+
+    contact.profile_picture_url = f"/api/v1/contacts/avatars/{filename}"
+    db.commit()
+    db.refresh(contact)
+    return serialize_contact(contact)
 
 
 @router.get("/{contact_id}", response_model=ContactOut)

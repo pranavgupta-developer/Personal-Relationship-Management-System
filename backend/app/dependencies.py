@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import IntegrationConnection, RelationshipCategory, User
 from app.security import decode_access_token
+from app.services.billing import get_or_create_user_subscription
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -34,7 +35,7 @@ SUPPORTED_PROVIDERS = [
 
 
 def seed_user_defaults(db: Session, user: User) -> None:
-    """Create default relationship categories and modular integration records for a new user."""
+    """Create default relationship categories, integration records, and Free plan subscription."""
     for name, slug, interval, weight, color in DEFAULT_CATEGORIES:
         db.add(
             RelationshipCategory(
@@ -58,13 +59,14 @@ def seed_user_defaults(db: Session, user: User) -> None:
             )
         )
     db.flush()
+    get_or_create_user_subscription(db, user)
 
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    """Validate Bearer JWT token and load the authenticated User."""
+    """Validate Bearer JWT token, token_version, and load the authenticated User."""
     if credentials is None or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -90,4 +92,20 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account not found.",
         )
+    token_ver = payload.get("tv")
+    if token_ver is not None and int(token_ver) != user.token_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been signed out. Please sign in again.",
+        )
     return user
+
+
+def get_current_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Require administrative role for platform-wide BI and operations endpoints."""
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access required.",
+        )
+    return current_user

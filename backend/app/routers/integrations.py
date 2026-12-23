@@ -11,6 +11,7 @@ from app.dependencies import get_current_user
 from app.models import IntegrationConnection, User
 from app.schemas import IntegrationOut, IntegrationUpdateRequest, ProviderType
 from app.security import decrypt_json, encrypt_json
+from app.services.billing import require_plan_feature
 from app.services.integrations import INTEGRATION_CATALOG
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
@@ -85,6 +86,7 @@ def update_integration(
         conn.auto_sync_enabled = False
         conn.config_enc = None
     else:
+        require_plan_feature(db, current_user, "allow_integrations", "External Integrations")
         existing_cfg = decrypt_json(conn.config_enc)
         merged = {**existing_cfg, **{k: str(v) for k, v in payload.config.items() if v}}
         missing = [req for req in meta["required_fields"] if not merged.get(req)]

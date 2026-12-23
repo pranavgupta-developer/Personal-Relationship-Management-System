@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Contact, ImportantEvent, ReminderNotification, User
+from app.services.email import send_email
 
 
 HOLIDAY_PRESETS = [
@@ -195,6 +196,15 @@ def process_event_reminders(db: Session, user: User, horizon_days: int = 14) -> 
                     db.add(notif)
                     db.flush()
                 created.append(notif)
+                if notif.status == "sent" and (user.notification_preferences or {}).get("email_reminders", True):
+                    send_email(
+                        db,
+                        user_id=user.id,
+                        recipient_email=user.email,
+                        category="reminder",
+                        subject=f"KithAI Reminder: {title}",
+                        body_text=body,
+                    )
             except IntegrityError:
                 # Deduplicated cleanly by database constraint
                 continue
